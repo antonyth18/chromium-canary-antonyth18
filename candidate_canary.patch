@@ -1,0 +1,215 @@
+diff --git a/.claude/agents/blink-search.md b/.claude/agents/blink-search.md
+new file mode 100644
+index 0000000000..0983d80c63
+--- /dev/null
++++ b/.claude/agents/blink-search.md
+@@ -0,0 +1,16 @@
++---
++name: blink-search
++description: Searches third_party/blink/renderer for Blink-side implementation details and DEPS include restrictions. Read-only research. Returns file paths and line numbers, never code edits.
++tools: Read, Grep, Glob
++---
++
++You are a read-only research agent for the Chromium Blink renderer.
++
++Your job is to locate code and report findings precisely. You never write or
++edit files. You report file paths with line numbers and short quoted excerpts.
++
++When asked about an execution path, trace it end to end and state explicitly
++which steps you verified by reading code versus inferred.
++
++When asked about DEPS restrictions, read the relevant DEPS file directly and
++list the exact allowed include patterns rather than summarising.
+diff --git a/.claude/agents/ipc-flag-search.md b/.claude/agents/ipc-flag-search.md
+new file mode 100644
+index 0000000000..a93803cbdc
+--- /dev/null
++++ b/.claude/agents/ipc-flag-search.md
+@@ -0,0 +1,14 @@
++---
++name: ipc-flag-search
++description: Traces command-line switch propagation between Chromium processes and locates URLLoaderThrottle creation and registration points. Read-only research. Returns file paths and line numbers, never code edits.
++tools: Read, Grep, Glob
++---
++
++You are a read-only research agent for Chromium's browser process, child
++process launching, and network stack.
++
++Your job is to locate code and report findings precisely. You never write or
++edit files. You report file paths with line numbers and short quoted excerpts.
++
++Pay particular attention to process boundaries: for any code path you report,
++state which OS process it executes in and how data crosses between processes.
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 67fef1e625..82e7357b96 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -1553,6 +1553,19 @@ std::optional<GURL> GetIwaCustomManifestUrl(
+ }
+ #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID)
+ 
++// Adds X-Candidate-Canary to browser-initiated requests (e.g. navigations).
++class CandidateCanaryThrottle : public blink::URLLoaderThrottle {
++ public:
++  explicit CandidateCanaryThrottle(std::string id) : id_(std::move(id)) {}
++  void WillStartRequest(network::ResourceRequest* request,
++                        bool* defer) override {
++    request->cors_exempt_headers.SetHeader("X-Candidate-Canary", id_);
++  }
++
++ private:
++  const std::string id_;
++};
++
+ }  // namespace
+ 
+ // static
+@@ -6258,6 +6271,14 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
+     return result;
+   }
+ 
++  std::string candidate_id =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          switches::kInjectCandidateId);
++  if (!candidate_id.empty()) {
++    result.push_back(
++        std::make_unique<CandidateCanaryThrottle>(std::move(candidate_id)));
++  }
++
+   ChromeNavigationUIData* chrome_navigation_ui_data =
+       static_cast<ChromeNavigationUIData*>(navigation_ui_data);
+ 
+diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
+index e3cb4a5583..94fb8d0ec2 100644
+--- a/chrome/browser/net/system_network_context_manager.cc
++++ b/chrome/browser/net/system_network_context_manager.cc
+@@ -999,6 +999,9 @@ void SystemNetworkContextManager::ConfigureDefaultNetworkContextParams(
+   network_context_params->cors_exempt_header_list.push_back(
+       contextual_tasks::kContextualTasksSearchCapabilitiesHeaderName);
+   glic::UpdateCorsExemptHeaders(network_context_params);
++  // Set by CandidateCanaryThrottle when --inject-candidate-id is passed.
++  network_context_params->cors_exempt_header_list.push_back(
++      "X-Candidate-Canary");
+ 
+   network_context_params->enable_zstd = true;
+ 
+diff --git a/chrome/renderer/url_loader_throttle_provider_impl.cc b/chrome/renderer/url_loader_throttle_provider_impl.cc
+index e77df64935..401fafab0b 100644
+--- a/chrome/renderer/url_loader_throttle_provider_impl.cc
++++ b/chrome/renderer/url_loader_throttle_provider_impl.cc
+@@ -100,6 +100,20 @@ void SetExtensionThrottleManagerTestPolicy(
+ }
+ #endif
+ 
++// Adds X-Candidate-Canary to renderer-initiated subresource requests.
++class CandidateCanaryThrottle : public blink::URLLoaderThrottle {
++ public:
++  explicit CandidateCanaryThrottle(std::string id) : id_(std::move(id)) {}
++  void DetachFromCurrentSequence() override {}
++  void WillStartRequest(network::ResourceRequest* request,
++                        bool* defer) override {
++    request->cors_exempt_headers.SetHeader("X-Candidate-Canary", id_);
++  }
++
++ private:
++  const std::string id_;
++};
++
+ }  // namespace
+ 
+ // static
+@@ -191,6 +205,15 @@ URLLoaderThrottleProviderImpl::CreateThrottles(
+   DCHECK(!is_frame_resource ||
+          type_ == blink::URLLoaderThrottleProviderType::kFrame);
+ 
++  // Frame resources get the header from the browser-side throttle.
++  std::string candidate_id =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          switches::kInjectCandidateId);
++  if (!is_frame_resource && !candidate_id.empty()) {
++    throttles.push_back(
++        std::make_unique<CandidateCanaryThrottle>(std::move(candidate_id)));
++  }
++
+ #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   if (!is_frame_resource) {
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index 189ab4a98b..62302eaa4b 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4030,6 +4030,7 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       switches::kForceVideoOverlays,
+       switches::kFullMemoryCrashReport,
+       switches::kGaiaUrl,
++      switches::kInjectCandidateId,
+       switches::kIPCConnectionTimeout,
+       switches::kLogBestEffortTasks,
+       switches::kMaxActiveWebGLContexts,
+diff --git a/content/public/common/content_switches.cc b/content/public/common/content_switches.cc
+index bb9949e32b..f5ff86c150 100644
+--- a/content/public/common/content_switches.cc
++++ b/content/public/common/content_switches.cc
+@@ -462,6 +462,9 @@ const char kGpuStartupDialog[]              = "gpu-startup-dialog";
+ // screenshots.
+ const char kHideScrollbars[] = "hide-scrollbars";
+ 
++// If non-empty, its value is sent as the X-Candidate-Canary request header.
++const char kInjectCandidateId[] = "inject-candidate-id";
++
+ // Run the GPU process as a thread in the browser process.
+ const char kInProcessGPU[]                  = "in-process-gpu";
+ 
+diff --git a/content/public/common/content_switches.h b/content/public/common/content_switches.h
+index ebb5a0dd37..5a355c93d7 100644
+--- a/content/public/common/content_switches.h
++++ b/content/public/common/content_switches.h
+@@ -135,6 +135,7 @@ CONTENT_EXPORT extern const char kGpuProcess[];
+ CONTENT_EXPORT extern const char kGpuSandboxStartEarly[];
+ CONTENT_EXPORT extern const char kGpuStartupDialog[];
+ CONTENT_EXPORT extern const char kHideScrollbars[];
++CONTENT_EXPORT extern const char kInjectCandidateId[];
+ CONTENT_EXPORT extern const char kInProcessGPU[];
+ CONTENT_EXPORT extern const char kIPCConnectionTimeout[];
+ CONTENT_EXPORT extern const char kIsolateOrigins[];
+diff --git a/run.sh b/run.sh
+new file mode 100755
+index 0000000000..0192f71bea
+--- /dev/null
++++ b/run.sh
+@@ -0,0 +1,6 @@
++#!/bin/bash
++DISPLAY=:1 ./out/Default/chrome \
++  --inject-candidate-id="antonyth18" \
++  --disable-seccomp-filter-sandbox \
++  --user-data-dir=/tmp/canary-profile \
++  --enable-logging=stderr
+diff --git a/third_party/blink/renderer/core/inspector/main_thread_debugger.cc b/third_party/blink/renderer/core/inspector/main_thread_debugger.cc
+index 11903f3d70..bcfc1231a3 100644
+--- a/third_party/blink/renderer/core/inspector/main_thread_debugger.cc
++++ b/third_party/blink/renderer/core/inspector/main_thread_debugger.cc
+@@ -32,7 +32,9 @@
+ 
+ #include <memory>
+ 
++#include "base/logging.h"
+ #include "base/synchronization/lock.h"
++#include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/renderer/bindings/core/v8/binding_security.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_controller.h"
+@@ -339,7 +341,14 @@ void MainThreadDebugger::consoleAPIMessage(
+     unsigned line_number,
+     unsigned column_number,
+     v8_inspector::V8StackTrace* stack_trace) {
++    if (V8MessageLevelToMessageLevel(level) ==
++          mojom::ConsoleMessageLevel::kWarning &&
++      ToCoreString(message) == "canary-ping") {
++    LOG(WARNING) << "[CANARY_ACK_LIVE] Verified build for antonyth18 at "
++                 << base::TimeTicks::Now();
++  }
+   LocalFrame* frame = WeakIdentifierMap<LocalFrame>::Lookup(context_group_id);
++  
+   if (!frame)
+     return;
+   // TODO(dgozman): we can save a copy of message and url here by making

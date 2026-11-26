@@ -1,0 +1,153 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 · Claude Team
+ ▝▝   ▝▝   ~/chromium/src
+
+
+❯ The renderer-side throttle crashes with "NOTREACHED hit. Throttle added cors  
+  unsafe header X-Candidate-Canary" at throttling_url_loader.cc:60. Investigate 
+  only, write no code yet. Find how Chromium lets a renderer throttle add a     
+  non-CORS-safelisted header — look at cors_exempt_headers on ResourceRequest   
+  and how cors_exempt_header_list is populated in NetworkContextParams. Report  
+  how many lines and which files it would take, and whether it works for both   
+  navigations and subresources. Then stop and wait.                             
+
+  Ran 5 shell commands (ctrl+o to expand)
+
+● Confirmed the header list is shared by profile and system contexts and is sent
+  to renderers. Last check: whether header-name matching is case-sensitive.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● I found the fix. It's about 5 changed lines in 3 files, and it covers both
+  navigations and subresources.
+
+  Why it crashes
+
+  CheckThrottleWillNotCauseCorsPreflight
+  (third_party/blink/common/loader/throttling_url_loader.cc:37-81) fires when a
+  throttle adds a header to request->headers that isn't CORS-safelisted. Your
+  renderer throttle (chrome/renderer/url_loader_throttle_provider_impl.cc) puts
+  X-Candidate-Canary into request->headers, so it trips the check.
+
+  How Chromium allows it
+
+  1. ResourceRequest::cors_exempt_headers
+     (services/network/public/cpp/resource_request.h:219, documented at
+     url_request.mojom:320-337). Headers in this field skip the CORS check and
+     are merged into the real request afterwards. Variations' X-Client-Data
+     works this way (components/variations/net/variations_http_headers.cc:298),
+     and so does GoogleURLLoaderThrottle
+     (chrome/common/google_url_loader_throttle.cc:192-207).
+  2. NetworkContextParams::cors_exempt_header_list (network_context.mojom:559).
+     Every name used in cors_exempt_headers must be registered here. If it
+     isn't, CorsURLLoaderFactory rejects the request
+     (cors_url_loader_factory.cc:896), which means a network error rather than a
+     DCHECK.
+     - Chrome registers its names in
+       SystemNetworkContextManager::ConfigureDefaultNetworkContextParams
+       (chrome/browser/net/system_network_context_manager.cc:994-1001). Profile
+       contexts also go through this function
+       (profile_network_context_service.cc:1351), so one addition there covers
+       both system and profile contexts.
+     - StoragePartitionImpl::InitNetworkContext stores the final list
+       (storage_partition_impl.cc:3599). It then reaches the renderer through
+       InitializeRenderer (render_process_host_impl.cc:2092) and
+       RenderThreadImpl → blink::SetCorsExemptHeaderList. Service workers get it
+       via embedded_worker_instance.cc:324, and shared workers get it through
+       their own stub. The DCHECK checks against this same list.
+
+  The change
+
+  ┌───────────────────────────────┬───────────────────────────────┬─────────┐
+  │             File              │            Change             │  Lines  │
+  ├───────────────────────────────┼───────────────────────────────┼─────────┤
+  │                               │ cors_exempt_header_list.push_ │         │
+  │ chrome/browser/net/system_net │ back("X-Candidate-Canary"),   │ +1–4    │
+  │ work_context_manager.cc       │ unconditionally or only when  │         │
+  │                               │ the switch is set             │         │
+  ├───────────────────────────────┼───────────────────────────────┼─────────┤
+  │ chrome/renderer/url_loader_th │ request->headers.SetHeader →  │ 1       │
+  │ rottle_provider_impl.cc       │ request->cors_exempt_headers. │ changed │
+  │                               │ SetHeader                     │         │
+  ├───────────────────────────────┼───────────────────────────────┼─────────┤
+  │ chrome/browser/chrome_content │ Same swap in the browser-side │ 1       │
+  │ _browser_client.cc            │  throttle (recommended, not   │ changed │
+  │                               │ strictly needed)              │         │
+  └───────────────────────────────┴───────────────────────────────┴─────────┘
+
+  Optionally, a shared kCandidateCanaryHeader constant would add one small
+  header file. Without it, the three spellings must match exactly. Both the
+  renderer DCHECK and the network service store the list as a case-sensitive
+  flat_set<std::string>, so x-candidate-canary would not match
+  X-Candidate-Canary.
+
+  Navigations and subresources
+
+  - Subresources (renderer throttle): this is the path that crashes, and the
+    change fixes it. Frames, dedicated workers, shared workers and service
+    workers all receive the list, so they're all covered.
+  - Navigations (browser throttle): this path doesn't crash today.
+    NavigationURLLoaderImpl passes cors_exempt_header_list=std::nullopt
+    (navigation_url_loader_impl.cc:1377), so the DCHECK exits early, and
+    navigation requests don't trigger a CORS preflight anyway. request->headers
+    works there, but switching to cors_exempt_headers is the safer choice. It
+    keeps the header out of any CORS handling on redirects or in service-worker
+    fetches. Once the name is registered, it works.
+
+  Things to be aware of
+
+  - Privacy: a CORS-exempt custom header is sent to every origin with no
+    preflight. Every site the browser contacts would receive the candidate ID.
+    If this build is used on the open web, consider limiting the header to
+    specific hosts in WillStartRequest.
+  - Upstream review: the comment at url_request.mojom:327 strongly discourages
+    new cors-exempt headers. That's fine for a local or canary build, but an
+    upstream change would need Loading/CORS OWNERS approval.
+  - Unrelated diff:
+    third_party/blink/renderer/core/inspector/main_thread_debugger.cc also has
+    local changes (a [CANARY_ACK] log). They aren't involved in this crash.
+
+  I haven't written any code. Tell me when to go ahead.
+
+✻ Cooked for 1m 15s · done Wednesday 6:20 PM
+
+❯ Go ahead. Don't add a shared constant or a new header file — just use the     
+  literal "X-Candidate-Canary" in all three places, spelled identically.        
+  Register it in cors_exempt_header_list unconditionally rather than gating on  
+  the switch, so the list doesn't change shape depending on launch flags.       
+  Switch both throttles to cors_exempt_headers.SetHeader.                       
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● Those long lines were already there, not mine. Compiling the three touched
+  files:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● I made the change in three files. All three compile in out/Default, but I
+  haven't run the browser, so the crash fix itself isn't tested yet.
+
+  - chrome/browser/net/system_network_context_manager.cc: in
+    ConfigureDefaultNetworkContextParams, right after
+    glic::UpdateCorsExemptHeaders, the header is now added to
+    cors_exempt_header_list unconditionally, with a one-line comment. This
+    function sets up both the system and profile network contexts, and the list
+    also reaches renderers and workers.
+  - chrome/renderer/url_loader_throttle_provider_impl.cc:110:
+    request->headers.SetHeader(...) is now
+    request->cors_exempt_headers.SetHeader(...).
+  - chrome/browser/chrome_content_browser_client.cc:1562: the same swap in the
+    browser-side throttle.
+
+  A grep confirms the literal "X-Candidate-Canary" is spelled the same in all
+  three places. There's no shared constant and no new file.
+
+  To check the fix, launch with --inject-candidate-id=<id> on a page that loads
+  cross-origin subresources. There should be no NOTREACHED from
+  throttling_url_loader.cc:60, and both the navigation and the subresource
+  requests should show the header.
+
+  One thing from before still applies: the header goes to every origin with no
+  preflight, so every site the browser contacts sees the candidate ID.
+
+✻ Brewed for 2m 7s · done Wednesday 6:23 PM
