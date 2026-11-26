@@ -1,7 +1,7 @@
 # Chromium Canary Submission — Antony Thaikadavil (@antonyth18)
 
-## 1. Loom Walkthrough Video https://youtu.be/WY9GrcpO1Ng
-* **Video URL:** [Watch Walkthrough]
+## 1. Loom Walkthrough Video
+* **Video URL:** [Watch Walkthrough](https://youtu.be/WY9GrcpO1Ng)
   *(Link sharing set to "Anyone with the link can view")*
 * **Note:** The video runs approximately 9 minutes rather than 5. The Part 3
   architecture explanation took longer than the allotted two minutes.
